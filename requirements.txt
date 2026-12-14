@@ -6,6 +6,7 @@ timm>=1.0.20,<1.1              # backbones (ConvNeXt-Tiny); latest is 1.0.32
 numpy>=1.26,<3
 pandas>=2.1,<4
 scikit-learn>=1.4,<2           # metrics, stratified/group splits
+scipy>=1.11
 pillow>=10.0
 opencv-python-headless>=4.9    # image I/O + corruptions
 albumentations>=2.0,<3         # train-time augmentation only

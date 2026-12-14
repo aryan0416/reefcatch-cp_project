@@ -59,3 +59,28 @@ download:
 
 leakage:
   phash_max_hamming: 4        # crops this close to a TRAIN crop count as near-duplicates
+
+train:
+  backbone: convnext_tiny.fb_in22k_ft_in1k   # timm name; ImageNet-22k pretrain, 28M params
+  pretrained: true
+  img_size: 224               # letterboxed: fish aspect ratio kept, padded to square
+  batch_size: 64
+  epochs: 12
+  lr: 2.0e-4
+  weight_decay: 0.05
+  warmup_epochs: 1
+  label_smoothing: 0.0        # kept at 0: smoothing distorts softmax scores that APS/RAPS use
+  sampler_power: 0.5          # sample class c with weight n_c^-0.5 (between natural and balanced)
+  num_workers: 4
+  amp: true                   # fp16 autocast on T4
+  grad_clip: 1.0
+  patience: 4                 # early stopping on val macro-F1
+  max_train_minutes: 90       # hard stop to stay inside the Kaggle budget
+  checkpoint: results/checkpoints/best.pt
+
+predict:
+  splits: [val, cal, test, unseen]
+  batch_size: 128
+  logits_dir: results/logits
+  ece_bins: 15
+  leak_check_hamming: 8       # Phase-1 follow-up: accuracy for test crops near vs far from train
