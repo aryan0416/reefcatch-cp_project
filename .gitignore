@@ -1,6 +1,7 @@
 data/raw/
 data/crops/
-data/*.csv
+data/crops_failures.csv
+data/manifest_v1.csv
 results/checkpoints/
 *.pt
 *.npz

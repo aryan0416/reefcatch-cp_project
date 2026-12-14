@@ -6,6 +6,7 @@ paths:
   labels_csv: data/raw/foid_labels_v100.csv
   crops_dir: data/crops
   manifest: data/manifest.csv
+  phash: data/phash.csv
   results_dir: results
 
 source:
@@ -40,6 +41,7 @@ data:
 split:
   unseen_cam_frac: 0.15       # cameras held out entirely -> natural "new vessel" shift test
   unseen_max_class_share: 0.30  # no class may lose >30% of its crops to held-out cameras
+  link_hamming: 4             # crops this close are treated as the same fish -> same split
   n_folds: 20                 # StratifiedGroupKFold folds over catch events (cam_id, seq_id)
   folds:                      # 12/2/3/3 of 20 = 60/10/15/15
     train: 12
@@ -50,6 +52,10 @@ split:
 download:
   workers: 32
   retries: 4
+  connect_timeout: 10         # s, per HTTP request
+  read_timeout: 30            # s without bytes before a request is aborted
+  stall_timeout: 120          # s with no image finishing -> restart the fetch process
+  max_restarts: 10
 
 leakage:
   phash_max_hamming: 4        # crops this close to a TRAIN crop count as near-duplicates

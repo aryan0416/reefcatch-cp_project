@@ -5,6 +5,8 @@ can span two adjacent sequences. This check measures what is left.
 Method: 64-bit perceptual hash (pHash) of each crop; for each non-train crop, the minimum
 Hamming distance to any train crop. Distance <= threshold counts as a near-duplicate.
 Also checks cal vs test, since conformal needs those two to be exchangeable but not copies.
+Distances are reported at several thresholds (0, 2, 4, 8) so you can see the whole
+distribution, not just the one used for linking in splits.py.
 Caveat: pHash on small crops of the same species on the same deck can give false hits,
 so look at results/figures/leakage_pairs.png before trusting the number.
 
@@ -16,7 +18,6 @@ Outputs:
 import argparse
 import os
 
-import imagehash
 import matplotlib
 
 matplotlib.use("Agg")
@@ -27,28 +28,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from src.config import load_config, set_seed
-
-
-def phash64(path: str) -> np.uint64:
-    bits = imagehash.phash(Image.open(path)).hash.flatten()
-    return np.uint64(int("".join("1" if b else "0" for b in bits), 2))
-
-
-def popcount(x: np.ndarray) -> np.ndarray:
-    if hasattr(np, "bitwise_count"):  # numpy >= 2.0
-        return np.bitwise_count(x)
-    table = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    return table[x.view(np.uint8)].reshape(*x.shape, 8).sum(-1)
-
-
-def min_dist(query: np.ndarray, ref: np.ndarray, chunk: int = 512):
-    best_d = np.empty(len(query), dtype=np.int64)
-    best_j = np.empty(len(query), dtype=np.int64)
-    for s in range(0, len(query), chunk):
-        d = popcount(query[s:s + chunk, None] ^ ref[None, :]).astype(np.int64)
-        best_j[s:s + chunk] = d.argmin(1)
-        best_d[s:s + chunk] = d.min(1)
-    return best_d, best_j
+from src.data.dedup import hex_to_u64, min_dist, phash_hex
 
 
 def main(config_path: str) -> None:
@@ -59,9 +39,14 @@ def main(config_path: str) -> None:
     man = pd.read_csv(cfg["paths"]["manifest"])
     man["path"] = crops_dir + "/" + man["crop_id"] + ".jpg"
     man = man[man["path"].map(os.path.exists)].reset_index(drop=True)
-    print(f"Hashing {len(man):,} crops ...")
-    man["h"] = [phash64(p) for p in tqdm(man["path"], unit="crop")]
-    H = man["h"].to_numpy(dtype=np.uint64)
+    ph_path = cfg["paths"]["phash"]
+    cache = pd.read_csv(ph_path) if os.path.exists(ph_path) else pd.DataFrame(columns=["crop_id", "phash"])
+    man = man.merge(cache, on="crop_id", how="left")
+    miss = man["phash"].isna()
+    if miss.any():
+        print(f"Hashing {int(miss.sum()):,} crops not in {ph_path} ...")
+        man.loc[miss, "phash"] = [phash_hex(p) for p in tqdm(man.loc[miss, "path"], unit="crop")]
+    H = hex_to_u64(man["phash"])
 
     rows, examples = [], []
     pairs = [("val", "train"), ("cal", "train"), ("test", "train"),
@@ -72,14 +57,12 @@ def main(config_path: str) -> None:
         if len(q) == 0 or len(r) == 0:
             continue
         d, j = min_dist(H[q], H[r])
-        exact = int((d == 0).sum())
-        near = int((d <= thr).sum())
-        same_label = int(((d <= thr) & (man.loc[q, "label"].to_numpy()
-                                         == man.loc[r[j], "label"].to_numpy())).sum())
-        rows.append({"query": q_split, "reference": r_split, "n_query": len(q),
-                     "exact_dupes": exact, f"near_dupes_le{thr}": near,
-                     "near_dupe_frac": round(near / len(q), 4),
-                     "near_dupes_same_label": same_label})
+        row = {"query": q_split, "reference": r_split, "n_query": len(q)}
+        for t in sorted({0, 2, thr, 8}):
+            row[f"d<={t}"] = int((d <= t).sum())
+        row[f"frac_d<={thr}"] = round(float((d <= thr).mean()), 4)
+        row["median_d"] = float(np.median(d))
+        rows.append(row)
         for k in np.argsort(d)[:4]:
             examples.append((man.loc[q[k], "path"], man.loc[r[j[k]], "path"],
                              f"{q_split} vs {r_split}  d={d[k]}"))

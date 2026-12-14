@@ -15,6 +15,15 @@ Our split:
   4. Cap dominant tuna classes in TRAIN only (never in cal/test: that would change
      the cal vs test class mix and break exchangeability).
 
+Second pass (after crops are downloaded and hashed with src.data.dedup):
+  The first leakage audit found pixel-identical crops in different catch events and even
+  on different cameras (the labels CSV has 4,118 box layouts repeated across seq_ids).
+  So seq_id alone is not a safe group. If data/phash.csv exists, crops with pHash
+  distance <= split.link_hamming are linked, catch events that share a linked pair are
+  merged into one "super_group" (union-find), and cameras that share a super_group are
+  held out together. Splitting on super_groups makes cross-split near-duplicates
+  impossible by construction at that threshold.
+
 Usage:
   python -m src.data.splits --config configs/default.yaml
 Outputs:
@@ -31,6 +40,26 @@ import pandas as pd
 from sklearn.model_selection import StratifiedGroupKFold
 
 from src.config import load_config, set_seed
+from src.data.dedup import hex_to_u64, near_pairs
+
+
+class UnionFind:
+    def __init__(self, n: int):
+        self.p = np.arange(n)
+
+    def find(self, x: int) -> int:
+        while self.p[x] != x:
+            self.p[x] = self.p[self.p[x]]
+            x = self.p[x]
+        return x
+
+    def union(self, a: int, b: int) -> None:
+        ra, rb = self.find(a), self.find(b)
+        if ra != rb:
+            self.p[max(ra, rb)] = min(ra, rb)
+
+    def labels(self) -> np.ndarray:
+        return np.array([self.find(i) for i in range(len(self.p))])
 
 
 def ensure_labels(cfg: dict) -> str:
@@ -61,21 +90,73 @@ def load_boxes(cfg: dict) -> pd.DataFrame:
     return df
 
 
+def link_super_groups(df: pd.DataFrame, cfg: dict) -> pd.DataFrame:
+    """Merge catch events (and cameras) connected by near-duplicate crops."""
+    ph_path = cfg["paths"]["phash"]
+    thr = cfg["split"]["link_hamming"]
+    ph = pd.read_csv(ph_path)
+    n0 = len(df)
+    df = df.merge(ph, on="crop_id", how="inner")  # only crops that were downloaded
+    print(f"Dedup pass: {len(df):,} of {n0:,} crops have a hash (downloaded)")
+    df = df.reset_index(drop=True)
+    H = hex_to_u64(df["phash"])
+    I, J = near_pairs(H, thr)
+    ev_codes, ev_names = pd.factorize(df["group"])
+    cross_ev = ev_codes[I] != ev_codes[J]
+    print(f"Near-duplicate crop pairs (d<={thr}): {len(I):,}; "
+          f"{int(cross_ev.sum()):,} link different catch events")
+    uf = UnionFind(len(ev_names))
+    for a, b in zip(ev_codes[I][cross_ev], ev_codes[J][cross_ev]):
+        uf.union(a, b)
+    # Second signal: the same camera, label and exact pixel box in two events is a
+    # duplicated frame (the labels CSV repeats 4,118 box layouts across seq_ids).
+    box_key = (df["cam_id"].astype(str) + "|" + df["label_l1"] + "|" + df["x_min"].astype(str) + ","
+               + df["y_min"].astype(str) + "," + df["x_max"].astype(str) + "," + df["y_max"].astype(str))
+    first_ev = pd.Series(ev_codes).groupby(box_key.values).transform("first").values
+    n_box = int((first_ev != ev_codes).sum())
+    for a, b in zip(ev_codes, first_ev):
+        if a != b:
+            uf.union(a, b)
+    print(f"Exact same-camera box matches linking different events: {n_box:,}")
+    sg = uf.labels()
+    df["super_group"] = "sg" + pd.Series(sg[ev_codes]).astype(str).values
+    size = df.groupby("super_group").size().sort_values(ascending=False)
+    print(f"Catch events: {len(ev_names):,} -> super_groups: {len(size):,}; "
+          f"largest has {size.iloc[0]:,} crops ({size.iloc[0] / len(df):.1%})")
+    if size.iloc[0] / len(df) > 0.05:
+        print("WARNING: one super_group holds >5% of crops; consider a lower link_hamming.")
+    # cameras sharing a super_group must be held out together
+    cam_codes, cam_names = pd.factorize(df["cam_id"])
+    ucam = UnionFind(len(cam_names))
+    first_cam = pd.Series(cam_codes).groupby(df["super_group"].values).transform("first").values
+    for a, b in zip(cam_codes, first_cam):
+        ucam.union(a, b)
+    cc = ucam.labels()
+    df["cam_component"] = cc[cam_codes]
+    n_cc = df["cam_component"].nunique()
+    print(f"Cameras: {len(cam_names)} -> {n_cc} camera components after linking")
+    return df.drop(columns=["phash"])
+
+
 def pick_unseen_cameras(df: pd.DataFrame, cfg: dict, seed: int) -> list:
-    """Random cameras until ~unseen_cam_frac of crops, with no class losing > max_share."""
+    """Random camera components until ~unseen_cam_frac of crops, no class losing > max_share."""
     frac = cfg["split"]["unseen_cam_frac"]
     max_share = cfg["split"]["unseen_max_class_share"]
     cls_total = df["label_l1"].value_counts()
-    cam_counts = df.groupby("cam_id").size()
+    comp = df["cam_component"] if "cam_component" in df else df["cam_id"]
+    comp_counts = df.groupby(comp).size()
+    comp_cams = df.groupby(comp)["cam_id"].unique()
     for attempt in range(5000):
         rng = np.random.default_rng(seed + attempt)
-        cams = rng.permutation(cam_counts.index.values)
+        comps = rng.permutation(comp_counts.index.values)
         chosen, n = [], 0
-        for c in cams:
+        for c in comps:
             if n >= frac * len(df):
                 break
-            chosen.append(c)
-            n += cam_counts[c]
+            if comp_counts[c] > 0.5 * frac * len(df):
+                continue  # never hold out one giant linked component
+            chosen += list(comp_cams[c])
+            n += comp_counts[c]
         held = df[df["cam_id"].isin(chosen)]["label_l1"].value_counts()
         share = (held / cls_total).fillna(0)
         if share.max() <= max_share:
@@ -91,11 +172,12 @@ def assign_seen_splits(seen: pd.DataFrame, cfg: dict, seed: int) -> pd.Series:
     n_folds = cfg["split"]["n_folds"]
     assert sum(folds_cfg.values()) == n_folds
     # stratify on each event's majority class
-    major = seen.groupby("group")["label_l1"].agg(lambda s: s.value_counts().index[0])
-    y = seen["group"].map(major)
+    key = "super_group" if "super_group" in seen else "group"
+    major = seen.groupby(key)["label_l1"].agg(lambda s: s.value_counts().index[0])
+    y = seen[key].map(major)
     sgkf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
     fold = pd.Series(-1, index=seen.index)
-    for k, (_, idx) in enumerate(sgkf.split(seen, y, groups=seen["group"])):
+    for k, (_, idx) in enumerate(sgkf.split(seen, y, groups=seen[key])):
         fold.iloc[idx] = k
     names = []
     for name, n in folds_cfg.items():
@@ -121,6 +203,12 @@ def main(config_path: str) -> None:
     seed = cfg["seed"]
     set_seed(seed)
     df = load_boxes(cfg)
+    dedup = os.path.exists(cfg["paths"]["phash"])
+    if dedup:
+        df = link_super_groups(df, cfg)
+    else:
+        print("No data/phash.csv yet: first pass, grouping by catch event only.")
+        df["super_group"] = df["group"]
 
     unseen_cams = pick_unseen_cameras(df, cfg, seed)
     df["split"] = "unseen"
@@ -140,6 +228,7 @@ def main(config_path: str) -> None:
     # ---- leakage assertions ----
     ev_splits = df.groupby("group")["split"].nunique()
     assert (ev_splits == 1).all(), "catch event in >1 split"
+    assert (df.groupby("super_group")["split"].nunique() == 1).all(), "super_group in >1 split"
     img_splits = df.groupby("img_id")["split"].nunique()
     assert (img_splits == 1).all(), "image in >1 split"
     seen_cams = set(df.loc[df["split"] != "unseen", "cam_id"])
@@ -148,7 +237,7 @@ def main(config_path: str) -> None:
     classes = cfg["data"]["classes"]
     df["label"] = df["label_l1"].map({c: i for i, c in enumerate(classes)})
     df["seen_camera_in_train"] = df["cam_id"].isin(set(df.loc[df["split"] == "train", "cam_id"]))
-    cols = ["crop_id", "img_id", "cam_id", "seq_id", "frame_id", "bbox_id", "group",
+    cols = ["crop_id", "img_id", "cam_id", "seq_id", "frame_id", "bbox_id", "group", "super_group",
             "x_min", "y_min", "x_max", "y_max", "label_l1", "label", "fao_mfa",
             "split", "seen_camera_in_train"]
     df = df[cols].sort_values(["split", "label", "crop_id"]).reset_index(drop=True)
@@ -159,8 +248,8 @@ def main(config_path: str) -> None:
     order = ["train", "val", "cal", "test", "unseen"]
     counts = pd.crosstab(df["label_l1"], df["split"]).reindex(index=classes, columns=order).fillna(0).astype(int)
     counts.loc["TOTAL"] = counts.sum()
-    events = df.groupby("split")["group"].nunique().reindex(order)
-    cams = df.groupby("split")["cam_id"].nunique().reindex(order)
+    events = df.groupby("split")["group"].nunique().reindex(order).fillna(0)
+    cams = df.groupby("split")["cam_id"].nunique().reindex(order).fillna(0)
     out_dir = os.path.join(cfg["paths"]["results_dir"], "metrics")
     os.makedirs(out_dir, exist_ok=True)
     counts.to_csv(os.path.join(out_dir, "split_counts.csv"))
@@ -171,6 +260,8 @@ def main(config_path: str) -> None:
         "events_per_split": events.astype(int).to_dict(),
         "cameras_per_split": cams.astype(int).to_dict(),
         "official_split_leak_note": "official flags put 3,618/13,526 catch events in >1 split; not used",
+        "dedup_pass": bool(dedup),
+        "super_groups_per_split": df.groupby("split")["super_group"].nunique().reindex(order).fillna(0).astype(int).to_dict(),
     }
     with open(os.path.join(out_dir, "split_report.json"), "w") as f:
         json.dump(report, f, indent=2)
