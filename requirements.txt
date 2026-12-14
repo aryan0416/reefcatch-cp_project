@@ -1,0 +1,20 @@
+# ReefCatch-CP requirements (checked against PyPI on 2026-12-14)
+# torch / torchvision: use the CUDA build preinstalled on Kaggle/Colab. Do NOT reinstall.
+# For a local CPU install: pip install torch torchvision  (tested range: torch>=2.3)
+
+timm>=1.0.20,<1.1              # backbones (ConvNeXt-Tiny); latest is 1.0.32
+numpy>=1.26,<3
+pandas>=2.1,<4
+scikit-learn>=1.4,<2           # metrics, stratified/group splits
+pillow>=10.0
+opencv-python-headless>=4.9    # image I/O + corruptions
+albumentations>=2.0,<3         # train-time augmentation only
+imagehash>=4.3                 # near-duplicate detection (leakage check)
+remotezip>=0.12,<1             # fetch single images from the 36 GB zip via HTTP range requests
+matplotlib>=3.8
+seaborn>=0.13
+pyyaml>=6.0
+tqdm>=4.66
+gradio>=5.0,<7                 # demo; latest is 6.x
+# Conformal prediction is implemented from scratch in src/conformal.py (no CP library),
+# so every line of APS/RAPS is yours to explain.

@@ -1,0 +1,55 @@
+# ReefCatch-CP default config. Every script takes --config configs/default.yaml
+seed: 42
+
+paths:
+  data_dir: data
+  labels_csv: data/raw/foid_labels_v100.csv
+  crops_dir: data/crops
+  manifest: data/manifest.csv
+  results_dir: results
+
+source:
+  labels_url: https://fishnet-data.s3-us-west-1.amazonaws.com/foid_labels_v100.zip
+  images_url: https://fishnet-data.s3-us-west-1.amazonaws.com/foid_images_v100.zip
+  local_images_zip: null      # set a path here if you downloaded the full 36 GB zip instead
+
+data:
+  # 13 species kept: >=400 boxes and present on several cameras.
+  # Excluded: Human, No fish, Water, Unknown, generic "Tuna", Oilfish (88% from one camera), rare species.
+  classes:
+    - Yellowfin tuna
+    - Albacore
+    - Skipjack tuna
+    - Bigeye tuna
+    - Mahi mahi
+    - Shortbill spearfish
+    - Opah
+    - Swordfish
+    - Striped marlin
+    - Shark
+    - Blue marlin
+    - Wahoo
+    - Escolar
+  min_box_side: 32            # px; drop tiny boxes
+  crop_pad: 0.10              # context margin around each box (fraction of box size)
+  crop_long_side: 288         # saved crop size (longest side, aspect kept)
+  jpeg_quality: 95
+  max_crops_per_group_class: 16 # 1 fps video: cap near-identical frames per catch event
+  train_cap_per_class: 12000    # cap dominant tunas in TRAIN only
+
+split:
+  unseen_cam_frac: 0.15       # cameras held out entirely -> natural "new vessel" shift test
+  unseen_max_class_share: 0.30  # no class may lose >30% of its crops to held-out cameras
+  n_folds: 20                 # StratifiedGroupKFold folds over catch events (cam_id, seq_id)
+  folds:                      # 12/2/3/3 of 20 = 60/10/15/15
+    train: 12
+    val: 2
+    cal: 3
+    test: 3
+
+download:
+  workers: 32
+  retries: 4
+
+leakage:
+  phash_max_hamming: 4        # crops this close to a TRAIN crop count as near-duplicates

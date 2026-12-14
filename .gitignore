@@ -1,0 +1,8 @@
+data/raw/
+data/crops/
+data/*.csv
+results/checkpoints/
+*.pt
+*.npz
+__pycache__/
+.ipynb_checkpoints/
